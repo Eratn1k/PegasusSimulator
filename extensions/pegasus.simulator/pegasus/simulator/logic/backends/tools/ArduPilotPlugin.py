@@ -41,7 +41,7 @@ class ArduPilotPlugin:
         # Number of consecutive missed ArduPilot controller messages
         self.connectionTimeoutCount = 0
         #  Max number of consecutive missed ArduPilot controller messages before timeout
-        self.connectionTimeoutMaxCount = 5  # Example value
+        self.connectionTimeoutMaxCount = 50  # Higher tolerance for non-blocking polling
         
         # Set true to enforce lock-step simulation
         self.isLockStep = False
@@ -54,10 +54,14 @@ class ArduPilotPlugin:
         # Keep track of the time the last servo packet was received.
         self.last_servo_packet_recv_time = 0
         
-        # Sockets
+        # Sockets (non-blocking so physics loops never stall on recvfrom)
         self.motor_control_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.motor_control_sock.setblocking(True)
         self.motor_control_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.motor_control_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        except OSError:
+            pass
+        self.motor_control_sock.setblocking(False)
         
         try:
             self.motor_control_sock.bind((self.fdm_address, self.fdm_port_in))
@@ -110,11 +114,14 @@ class ArduPilotPlugin:
         
 
     def send_state(self):
-        if self.motor_control_sock:
-            bytes_sent = self.motor_control_sock.sendto(
-                self.json_str,
-                (self.fcu_address, self.fcu_port_out)
-            )
+        if self.motor_control_sock and self.fcu_address is not None and self.fcu_port_out is not None:
+            try:
+                bytes_sent = self.motor_control_sock.sendto(
+                    self.json_str,
+                    (self.fcu_address, self.fcu_port_out)
+                )
+            except (BlockingIOError, OSError):
+                pass
 
     def unpack_servo_packet(self, data):
         # Ensure the data length is valid
@@ -152,7 +159,7 @@ class ArduPilotPlugin:
         Drains all unread packets from the UDP socket.
         """
 
-        # Set socket to non-blocking mode
+        # Ensure socket is in non-blocking mode
         self.motor_control_sock.setblocking(False)
         while True:
             try:
@@ -162,7 +169,7 @@ class ArduPilotPlugin:
                     self.fcu_address = client_addr
                     self.fcu_port_out = client_out
 
-            except BlockingIOError:
+            except (BlockingIOError, InterruptedError):
                 # No more data to read, exit the loop
                 break
             except Exception as e:
@@ -170,25 +177,24 @@ class ArduPilotPlugin:
                 print(f"An error occurred while draining packets: {e}")
                 break
         
-        # Reset the socket to blocking mode
-        self.motor_control_sock.setblocking(True)
         print("Drained all packets.")
 
 
     def receive_servo_packet(self):
-        # Determine wait time based on whether ArduPilot is online
-        wait_ms = 10 if self.arduPilotOnline else 1
-        wait_sec = wait_ms / 1000.0
+        # Non-blocking drain of all queued UDP servo packets, keeping only the latest valid packet
+        latest_valid = None
+        packets_read = 0
 
-        pkt_frame_rate = 0
-        pkt_frame_count = 0
+        while True:
+            try:
+                # Receive the data and get the client address and port
+                data, (client_addr, client_out) = self.motor_control_sock.recvfrom(self.SERVO_PACKET_SIZE)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                break
 
-        try:
-            # Set socket timeout based on wait_ms
-            self.motor_control_sock.settimeout(wait_sec)
-
-            # Receive the data and get the client address and port
-            data, (client_addr, client_out) = self.motor_control_sock.recvfrom(self.SERVO_PACKET_SIZE)
+            packets_read += 1
 
             # Store the FCU (ArduPilot SITL) address and port if not already set
             if self.fcu_address is None or self.fcu_port_out is None:
@@ -196,14 +202,12 @@ class ArduPilotPlugin:
                 self.fcu_port_out = client_out
 
             # Unpack the received packet
-            pkt_magic, pkt_frame_rate, pkt_frame_count, *pkt_pwm = self.unpack_servo_packet(data)
-            pkt_pwm = pkt_pwm[0]
+            pkt_magic, pkt_frame_rate, pkt_frame_count, pkt_pwm = self.unpack_servo_packet(data)
+            if pkt_magic is not None and pkt_pwm is not None:
+                latest_valid = (pkt_frame_rate, pkt_frame_count, pkt_pwm)
 
-            if pkt_magic is None:
-                return False, ()
-            
-        except socket.timeout:
-            if self.arduPilotOnline:
+        if latest_valid is None:
+            if packets_read == 0 and self.arduPilotOnline:
                 self.connectionTimeoutCount += 1
                 if self.connectionTimeoutCount > self.connectionTimeoutMaxCount:
                     self.connectionTimeoutCount = 0
@@ -215,6 +219,8 @@ class ArduPilotPlugin:
                         self.arduPilotOnline = False
                         print(f"Broken ArduPilot connection, resetting motor control.")
             return False, ()
+
+        pkt_frame_rate, pkt_frame_count, pkt_pwm = latest_valid
 
         # Handle ArduPilot online status
         if not self.arduPilotOnline:
@@ -252,10 +258,23 @@ class ArduPilotPlugin:
         return recieved, pwms
 
     def post_update(self, sensor_data, sim_time):
-        if sim_time > self.last_controller_update_time and self.arduPilotOnline:
+        if (
+            sim_time > self.last_controller_update_time
+            and self.arduPilotOnline
+            and self.fcu_address is not None
+            and self.fcu_port_out is not None
+        ):
             self.last_controller_update_time = sim_time
             self.create_state_json(sim_time=self.last_controller_update_time, sensor_data=sensor_data)
             self.send_state()
+
+    def close(self):
+        if self.motor_control_sock is not None:
+            try:
+                self.motor_control_sock.close()
+            except Exception:
+                pass
+            self.motor_control_sock = None
 
     # Mock Sensor Data
     @dataclass
@@ -289,7 +308,6 @@ if __name__ == '__main__':
     ap.drain_unread_packets()
 
     while True:
-        ap.pre_update()
-        ap.post_update(sensor_data=ap.SensorData())
+        ap.pre_update(sim_time=time.monotonic())
+        ap.post_update(sensor_data=ap.SensorData(), sim_time=time.monotonic())
         time.sleep(0.01)
-

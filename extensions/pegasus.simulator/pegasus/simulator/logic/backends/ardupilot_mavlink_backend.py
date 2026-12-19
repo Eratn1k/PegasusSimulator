@@ -604,14 +604,28 @@ class ArduPilotMavlinkBackend(Backend):
         self._is_running = False
 
         # Close the mavlink connection
-        self._connection.close()
-        self._connection = None
-        self.ap = None
+        if self._connection is not None:
+            try:
+                self._connection.close()
+            except Exception:
+                pass
+            self._connection = None
+
+        # Close the UDP socket in ArduPilotPlugin
+        if self.ap is not None:
+            try:
+                self.ap.close()
+            except Exception:
+                pass
+            self.ap = None
 
         # Close the ArduPilot if it was running
-        if self.ardupilot_autolaunch and self.ardupilot_autolaunch is not None:
+        if self.ardupilot_autolaunch and self.ardupilot_tool is not None:
             carb.log_info("Attempting to kill ArduPilot background process")
-            self.ardupilot_tool.kill_ardupilot()
+            try:
+                self.ardupilot_tool.kill_ardupilot()
+            except Exception:
+                pass
             self.ardupilot_tool = None
 
     def reset(self):
@@ -626,10 +640,21 @@ class ArduPilotMavlinkBackend(Backend):
         # Restart the sensor data
         self._sensor_data = SensorMsg()
 
+        if self.ap is not None:
+            try:
+                self.ap.close()
+            except Exception:
+                pass
+
         self.ap = ArduPilotPlugin(fdm_port_in=9002 + self._vehicle_id * 10)
         self.ap.drain_unread_packets()
 
         # Restart the connection
+        if self._connection is not None:
+            try:
+                self._connection.close()
+            except Exception:
+                pass
         self._connection = mavutil.mavlink_connection(self._connection_port)
 
         # Auxiliar variables to handle the lockstep between receiving sensor data and actuator control
@@ -683,24 +708,25 @@ class ArduPilotMavlinkBackend(Backend):
         self.ap.post_update(sim_time=self._current_utime, sensor_data=self._sensor_data)
 
     def update_is_armed(self):
-        # Use this loop to emulate a do-while loop (make sure this runs at least once)
-        msg = self._connection.recv_match(blocking=False)
+        if self._connection is None:
+            return
 
-        # If a message was received
-        if msg is not None:
-            if not self._armed:
-                if (
-                    msg.get_type() == "HEARTBEAT"
-                    and msg.type != mavutil.mavlink.MAV_TYPE_GCS
-                ):
-                    is_armed = self._connection.motors_armed()
-                    if is_armed:
-                        self._armed = True
-                        carb.log_warn("Drone is armed.")
-                    else:
-                        if self._armed == True:
-                            carb.log_warn("Drone is Disarmed.")
-                        self._armed = False
+        # Drain queued MAVLink messages so arm/disarm heartbeats aren't delayed
+        while True:
+            msg = self._connection.recv_match(blocking=False)
+            if msg is None:
+                break
+            if (
+                msg.get_type() == "HEARTBEAT"
+                and msg.type != mavutil.mavlink.MAV_TYPE_GCS
+            ):
+                is_armed = self._connection.motors_armed()
+                if is_armed and not self._armed:
+                    self._armed = True
+                    carb.log_warn("Drone is armed.")
+                elif not is_armed and self._armed:
+                    self._armed = False
+                    carb.log_warn("Drone is Disarmed.")
 
     def update_motor_commands(self, servos):
         if self._armed and servos != ():
