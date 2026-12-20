@@ -729,10 +729,12 @@ class ArduPilotMavlinkBackend(Backend):
                     carb.log_warn("Drone is Disarmed.")
 
     def update_motor_commands(self, servos):
-        if self._armed and servos != ():
-            self._rotor_data.update_input_reference(servos)
-        else:
+        if not self._armed or self.ap is None or not self.ap.arduPilotOnline:
             self._rotor_data.zero_input_reference()
+            return
+        if len(servos) > 0:
+            self._rotor_data.update_input_reference(servos)
+        # Hold the last valid rotor command when a non-blocking poll has no new packet yet.
 
     def send_heartbeat(self, mav_type=mavutil.mavlink.MAV_TYPE_GENERIC):
         """
